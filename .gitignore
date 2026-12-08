@@ -1,0 +1,10 @@
+# Generados por la compilación local o por GitHub Actions
+packaging/dist/
+packaging/build/
+packaging/salida/
+*.spec
+__pycache__/
+*.pyc
+
+# Salida del asistente en modo demo (solo al probarlo en local)
+Impresiones-Monografias/
