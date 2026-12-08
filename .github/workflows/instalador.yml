@@ -1,0 +1,73 @@
+name: Instalador del Asistente de Impresión
+
+# Compila el ejecutable y el instalador en la nube, sin tocar la PC de nadie.
+# Se ejecuta en cada push a main y manualmente desde la pestaña Actions.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar PyInstaller
+        run: pip install pyinstaller
+      - name: Generar el ejecutable (un solo archivo, sin consola)
+        run: >
+          pyinstaller --onefile --noconsole --name AsistenteImpresion
+          --distpath packaging/dist --workpath packaging/build --specpath packaging
+          asistente-impresion.py
+      - name: Instalar Inno Setup
+        run: choco install innosetup -y
+      - name: Compilar el instalador
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) { & $iscc packaging\instalador.iss } else { ISCC packaging\instalador.iss }
+      - name: Subir el instalador como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: AsistenteImpresion-Setup-Windows
+          path: packaging/salida/AsistenteImpresion-Setup.exe
+
+  # Al crear un tag v1.0, v1.1, etc., publica el instalador como Release
+  # descargable (los artefactos de Actions caducan; el Release no).
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AsistenteImpresion-Setup-Windows
+          path: instalador
+      - name: Publicar Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}" instalador/AsistenteImpresion-Setup.exe
+          --title "Asistente de Impresión ${{ github.ref_name }}"
+          --notes "Instalador de Windows del asistente de impresión (Monografías en línea). Se instala con siguiente-siguiente, sin necesitar Python."
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generar la app de macOS
+        run: bash packaging/build-macos.sh
+      - name: Subir la app como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: AsistenteImpresion-macOS
+          path: packaging/dist/AsistenteImpresion.app
