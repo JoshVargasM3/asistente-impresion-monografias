@@ -16,8 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Instalar PyInstaller
-        run: pip install pyinstaller
+      - name: Instalar PyInstaller y librerías de impresión
+        run: pip install pyinstaller pillow pywin32
       - name: Generar el ejecutable (un solo archivo, sin consola)
         run: >
           pyinstaller --onefile --noconsole --name AsistenteImpresion
