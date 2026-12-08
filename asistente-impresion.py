@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Asistente de Impresión — Monografías en línea
-==============================================
+Asistente de Impresión — Monografías en línea (v1.1)
+====================================================
 Programa local que el suscriptor instala en su computadora. Permite que la
 tienda le mande impresiones LIMPIAS directo a su impresora, sin que el archivo
 pase por el navegador, sin diálogo de impresión y sin dejar copia guardable.
@@ -10,13 +10,21 @@ pase por el navegador, sin diálogo de impresión y sin dejar copia guardable.
 Cómo funciona:
   1. El asistente escucha en http://127.0.0.1:18123 (solo en esta computadora).
   2. La página de la tienda lo detecta con GET /estado.
-  3. Al imprimir, la tienda le manda el trabajo por POST /imprimir con las
-     páginas en base64 y el folio registrado en el servidor.
-  4. El asistente arma el documento y lo manda a imprimir (o, en modo demo,
-     lo guarda como PDF en la carpeta «Impresiones-Monografias» y lo abre,
-     para que se vea el resultado tal como saldría de la impresora).
+  3. La tienda le pregunta las impresoras disponibles con GET /impresoras
+     y el comprador elige en cuál imprimir.
+  4. Al imprimir, la tienda le manda el trabajo por POST /imprimir con las
+     páginas en base64, el folio y la impresora elegida.
+  5. El asistente imprime DIRECTO y en silencio:
+     - Windows: dibuja cada página en la impresora elegida por GDI
+       (sin abrir ningún programa, sin diálogo y sin crear archivos).
+     - macOS / Linux: manda el documento a la cola de impresión (lp)
+       con un archivo temporal que se borra al terminar.
+     En modo "demo" (solo pruebas) guarda el PDF resultante y lo abre,
+     para ver cómo saldría sin gastar papel.
 
-Requisitos: Python 3.8+ (sin librerías externas).
+Requisitos: Python 3.8+. En Windows, el ejecutable instalable ya incluye
+las librerías de impresión (pywin32 y Pillow); si se corre el .py directo
+en Windows hacen falta `pip install pywin32 pillow`.
 Uso:  python asistente-impresion.py
 En Windows puedes usar el archivo «iniciar-asistente.bat» (doble clic).
 """
@@ -27,15 +35,18 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PUERTO = 18123
+VERSION = "1.1"
 
-# "demo" = guarda el PDF resultante y lo abre (para ver cómo saldría).
-# "real" = lo manda a la impresora predeterminada del sistema.
-MODO_IMPRESION = "demo"
+# "real" = imprime directo en la impresora elegida (o la predeterminada).
+# "demo" = guarda el PDF resultante y lo abre (para pruebas sin gastar papel).
+# Se puede forzar con la variable de entorno ASISTENTE_MODO=demo.
+MODO_IMPRESION = os.environ.get("ASISTENTE_MODO", "real").strip().lower()
 
 CARPETA_SALIDA = os.path.join(os.path.expanduser("~"), "Impresiones-Monografias")
 LOG = os.path.join(CARPETA_SALIDA, "asistente.log")
@@ -180,33 +191,151 @@ def construir_pdf(paginas_rgb, folio):
     return bytes(salida)
 
 
+# -------------------------------------------------------------- impresoras
+def listar_impresoras():
+    """Devuelve (lista_de_nombres, nombre_predeterminada_o_None)."""
+    try:
+        if sys.platform.startswith("win"):
+            import win32print
+            banderas = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+            nombres = []
+            for tup in win32print.EnumPrinters(banderas):
+                nombre = tup[2]
+                if nombre and nombre not in nombres:
+                    nombres.append(nombre)
+            try:
+                predeterminada = win32print.GetDefaultPrinter()
+            except Exception:  # noqa: BLE001
+                predeterminada = nombres[0] if nombres else None
+            return nombres, predeterminada
+        salida = subprocess.run(["lpstat", "-p"], capture_output=True, text=True,
+                                timeout=10).stdout
+        nombres = []
+        for linea in salida.splitlines():
+            if linea.startswith("printer "):
+                partes = linea.split()
+                if len(partes) >= 2 and partes[1] not in nombres:
+                    nombres.append(partes[1])
+        predeterminada = None
+        salida_d = subprocess.run(["lpstat", "-d"], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        if ":" in salida_d:
+            candidata = salida_d.split(":", 1)[1].strip()
+            if candidata in nombres:
+                predeterminada = candidata
+        if predeterminada is None and nombres:
+            predeterminada = nombres[0]
+        return nombres, predeterminada
+    except Exception as e:  # noqa: BLE001
+        registrar("No se pudieron listar las impresoras: %s" % e)
+        return [], None
+
+
 # ------------------------------------------------------------------- imprimir
-def imprimir_pdf(ruta_pdf, folio):
-    if MODO_IMPRESION == "real":
+def _imprimir_windows_gdi(paginas_rgb, folio, impresora):
+    """Impresión directa y silenciosa en Windows por GDI (pywin32 + Pillow).
+
+    No abre ningún programa, no muestra diálogo y no crea archivos.
+    """
+    import win32print
+    import win32ui
+    from PIL import Image, ImageWin
+
+    nombre = impresora or win32print.GetDefaultPrinter()
+    dc = win32ui.CreateDC()
+    dc.CreatePrinterDC(nombre)
+    ancho_px = dc.GetDeviceCaps(8)    # HORZRES: ancho imprimible en píxeles
+    alto_px = dc.GetDeviceCaps(10)    # VERTRES: alto imprimible en píxeles
+    dc.StartDoc("Monografias - %s" % folio)
+    try:
+        for (ancho, alto, rgb) in paginas_rgb:
+            img = Image.frombytes("RGB", (ancho, alto), rgb)
+            escala = min(ancho_px / ancho, alto_px / alto)
+            nw, nh = max(1, int(ancho * escala)), max(1, int(alto * escala))
+            x = (ancho_px - nw) // 2
+            y = (alto_px - nh) // 2
+            dc.StartPage()
+            ImageWin.Dib(img).draw(dc.GetHandleOutput(), (x, y, x + nw, y + nh))
+            try:
+                dc.TextOut(x, min(y + nh + 24, alto_px - 40), folio)
+            except Exception:  # noqa: BLE001
+                pass
+            dc.EndPage()
+        dc.EndDoc()
+    finally:
+        dc.DeleteDC()
+    return nombre
+
+
+def _imprimir_con_lp(pdf_bytes, impresora):
+    """macOS/Linux: manda el PDF a la cola con lp y borra el temporal."""
+    fd, ruta = tempfile.mkstemp(prefix="monografias-", suffix=".pdf")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(pdf_bytes)
+        comando = ["lp"]
+        if impresora:
+            comando += ["-d", impresora]
+        comando.append(ruta)
+        subprocess.run(comando, timeout=60, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+
+
+def imprimir_trabajo(paginas_rgb, pdf_bytes, folio, impresora):
+    """Imprime según el modo. Devuelve el nombre de la impresora usada."""
+    if MODO_IMPRESION == "demo":
+        os.makedirs(CARPETA_SALIDA, exist_ok=True)
+        nombre_arch = "impresion-%s.pdf" % folio.replace(" ", "_").replace(":", "").replace("/", "-")
+        ruta = os.path.join(CARPETA_SALIDA, nombre_arch)
+        with open(ruta, "wb") as f:
+            f.write(pdf_bytes)
+        registrar("MODO DEMO: documento guardado como saldría de la impresora: %s" % ruta)
         try:
             if sys.platform.startswith("win"):
-                subprocess.run(["powershell", "-NoProfile", "-Command",
-                                "Start-Process -FilePath '%s' -Verb Print" % ruta_pdf],
-                               timeout=60, check=False)
+                os.startfile(ruta)  # noqa: S606
             elif sys.platform == "darwin":
-                subprocess.run(["lp", ruta_pdf], timeout=60, check=False)
+                subprocess.run(["open", ruta], check=False)
             else:
-                subprocess.run(["lp", ruta_pdf], timeout=60, check=False)
-            registrar("Trabajo enviado a la impresora predeterminada: %s" % folio)
-        except Exception as e:  # noqa: BLE001
-            registrar("No se pudo imprimir (%s); el PDF quedó en %s" % (e, ruta_pdf))
-    else:
-        registrar("MODO DEMO: documento guardado como saldría de la impresora: %s" % ruta_pdf)
-        try:
-            if sys.platform.startswith("win"):
-                os.startfile(ruta_pdf)  # noqa: S606
-            elif sys.platform == "darwin":
-                subprocess.run(["open", ruta_pdf], check=False)
-            else:
-                subprocess.run(["xdg-open", ruta_pdf], check=False,
+                subprocess.run(["xdg-open", ruta], check=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:  # noqa: BLE001
             pass
+        return "(modo demo, sin impresora)"
+
+    if sys.platform.startswith("win"):
+        try:
+            nombre = _imprimir_windows_gdi(paginas_rgb, folio, impresora)
+            registrar("Trabajo impreso directo en «%s»: %s" % (nombre, folio))
+            return nombre
+        except ImportError:
+            registrar("Faltan pywin32/Pillow en este equipo; se usa el respaldo por PDF.")
+            _nombres, predeterminada = listar_impresoras()
+            nombre = impresora or predeterminada or "predeterminada"
+            fd, ruta = tempfile.mkstemp(prefix="monografias-", suffix=".pdf")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(pdf_bytes)
+                subprocess.run(["powershell", "-NoProfile", "-Command",
+                                "Start-Process -FilePath '%s' -Verb PrintTo" % ruta],
+                               timeout=60, check=False)
+            finally:
+                try:
+                    os.remove(ruta)
+                except OSError:
+                    pass
+            registrar("Trabajo enviado (respaldo) a «%s»: %s" % (nombre, folio))
+            return nombre
+
+    _imprimir_con_lp(pdf_bytes, impresora)
+    _nombres, predeterminada = listar_impresoras()
+    nombre = impresora or predeterminada or "predeterminada"
+    registrar("Trabajo enviado a la cola de «%s»: %s" % (nombre, folio))
+    return nombre
 
 
 # ------------------------------------------------------------------- servidor
@@ -218,6 +347,14 @@ class Manejador(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Allow-Private-Network", "true")
 
+    def _responder_json(self, codigo, objeto):
+        cuerpo = json.dumps(objeto).encode("utf-8")
+        self.send_response(codigo)
+        self._cabeceras()
+        self.send_header("Content-Length", str(len(cuerpo)))
+        self.end_headers()
+        self.wfile.write(cuerpo)
+
     def do_OPTIONS(self):
         self.send_response(204)
         self._cabeceras()
@@ -225,21 +362,22 @@ class Manejador(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/estado"):
-            cuerpo = json.dumps({"asistente": "Monografias", "estado": "activo",
-                                 "version": "1.0", "modo": MODO_IMPRESION}).encode("utf-8")
-            self.send_response(200)
-            self._cabeceras()
-            self.send_header("Content-Length", str(len(cuerpo)))
-            self.end_headers()
-            self.wfile.write(cuerpo)
+            self._responder_json(200, {"asistente": "Monografias", "estado": "activo",
+                                       "version": VERSION, "modo": MODO_IMPRESION})
+        elif self.path.startswith("/impresoras"):
+            nombres, predeterminada = listar_impresoras()
+            self._responder_json(200, {
+                "impresoras": [{"nombre": n, "predeterminada": n == predeterminada}
+                               for n in nombres],
+                "predeterminada": predeterminada})
         elif self.path in ("/", "/index.html"):
             html = ("<!DOCTYPE html><html lang='es'><meta charset='utf-8'>"
                     "<title>Asistente de Impresión</title>"
                     "<body style='font-family:sans-serif;text-align:center;padding:40px'>"
                     "<h1>🖨 Asistente de Impresión — ACTIVO</h1>"
-                    "<p>Monografías en línea · puerto %d · modo %s</p>"
+                    "<p>Monografías en línea · puerto %d · versión %s · modo %s</p>"
                     "<p>Ya puedes volver a la tienda e imprimir por el canal directo.</p>"
-                    "</body></html>" % (PUERTO, MODO_IMPRESION)).encode("utf-8")
+                    "</body></html>" % (PUERTO, VERSION, MODO_IMPRESION)).encode("utf-8")
             self.send_response(200)
             self._cabeceras("text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
@@ -260,34 +398,21 @@ class Manejador(BaseHTTPRequestHandler):
             largo = int(self.headers.get("Content-Length", "0"))
             datos = json.loads(self.rfile.read(largo).decode("utf-8"))
             folio = str(datos.get("folio", "SIN-FOLIO"))
+            impresora = datos.get("impresora") or None
             paginas_b64 = datos.get("paginasBase64", [])
             if not paginas_b64:
                 raise ValueError("El trabajo no trae páginas")
             paginas_rgb = [png_a_rgb(base64.b64decode(p)) for p in paginas_b64]
             pdf = construir_pdf(paginas_rgb, folio)
-            os.makedirs(CARPETA_SALIDA, exist_ok=True)
-            nombre = "impresion-%s.pdf" % folio.replace(" ", "_").replace(":", "").replace("/", "-")
-            ruta = os.path.join(CARPETA_SALIDA, nombre)
-            with open(ruta, "wb") as f:
-                f.write(pdf)
-            registrar("Trabajo recibido: %s (%d páginas, %d bytes)"
-                      % (folio, len(paginas_rgb), len(pdf)))
-            imprimir_pdf(ruta, folio)
-            cuerpo = json.dumps({"ok": True, "folio": folio,
-                                 "paginas": len(paginas_rgb)}).encode("utf-8")
-            self.send_response(200)
-            self._cabeceras()
-            self.send_header("Content-Length", str(len(cuerpo)))
-            self.end_headers()
-            self.wfile.write(cuerpo)
+            registrar("Trabajo recibido: %s (%d páginas)" % (folio, len(paginas_rgb)))
+            nombre_usada = imprimir_trabajo(paginas_rgb, pdf, folio, impresora)
+            self._responder_json(200, {"ok": True, "folio": folio,
+                                       "paginas": len(paginas_rgb),
+                                       "impresora": nombre_usada,
+                                       "modo": MODO_IMPRESION})
         except Exception as e:  # noqa: BLE001
             registrar("ERROR en trabajo de impresión: %s" % e)
-            cuerpo = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
-            self.send_response(400)
-            self._cabeceras()
-            self.send_header("Content-Length", str(len(cuerpo)))
-            self.end_headers()
-            self.wfile.write(cuerpo)
+            self._responder_json(400, {"ok": False, "error": str(e)})
 
     def log_message(self, _formato, *_args):
         pass  # silencio: el registro propio va a consola y al log
@@ -296,8 +421,8 @@ class Manejador(BaseHTTPRequestHandler):
 def main():
     os.makedirs(CARPETA_SALIDA, exist_ok=True)
     servidor = ThreadingHTTPServer(("127.0.0.1", PUERTO), Manejador)
-    registrar("Asistente de Impresión iniciado en http://127.0.0.1:%d (modo %s)"
-              % (PUERTO, MODO_IMPRESION))
+    registrar("Asistente de Impresión v%s iniciado en http://127.0.0.1:%d (modo %s)"
+              % (VERSION, PUERTO, MODO_IMPRESION))
     print("Deja esta ventana abierta mientras usas la tienda. Ctrl+C para salir.")
     try:
         servidor.serve_forever()
